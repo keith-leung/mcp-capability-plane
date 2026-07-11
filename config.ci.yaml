@@ -1,0 +1,27 @@
+mode: mock
+
+default_provider: minimax
+
+providers:
+  mimo:
+    base_url: https://api.xiaomimimo.com/v1
+    api_key: MOCK
+    tiers:
+      low:    { model: mimo-v2.5-pro-ultraspeed }
+      medium: { model: mimo-v2.5-pro-ultraspeed }
+      high:   { model: mimo-v2.5-pro-ultraspeed }
+  minimax:
+    base_url: https://gpt-agent.cc/v1
+    api_key: MOCK
+    tiers:
+      low:    { model: MiniMax-M2.7-highspeed }
+      medium: { model: MiniMax-M2.7-highspeed }
+      high:   { model: MiniMax-M2.7-highspeed }
+
+judge:
+  provider: minimax
+  tier: medium
+
+web_api:
+  mock_server_url: http://127.0.0.1:8765
+  timeout_seconds: 10
