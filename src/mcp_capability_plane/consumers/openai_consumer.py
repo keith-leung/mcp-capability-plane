@@ -42,53 +42,56 @@ def _build_model(config_path: str) -> OpenAIChatCompletionsModel:
 
 async def list_tools_demo(config_path: str) -> dict[str, Any]:
     model = _build_model(config_path)
-    agent = Agent(
-        name="list-tools-agent",
-        instructions="List all available tools and return their names.",
-        model=model,
-        mcp_servers=[_build_mcp_client()],
-    )
-    result = await Runner.run(agent, "List all available tools.")
-    return {
-        "final_output": str(result.final_output),
-        "tools_listed": True,
-    }
+    async with _build_mcp_client() as mcp_server:
+        agent = Agent(
+            name="list-tools-agent",
+            instructions="List all available tools and return their names.",
+            model=model,
+            mcp_servers=[mcp_server],
+        )
+        result = await Runner.run(agent, "List all available tools.")
+        return {
+            "final_output": str(result.final_output),
+            "tools_listed": True,
+        }
 
 
 async def call_tool_demo(config_path: str) -> dict[str, Any]:
     model = _build_model(config_path)
-    agent = Agent(
-        name="dictionary-search-agent",
-        instructions=(
-            "You are a helpful assistant with access to a dictionary-search tool. "
-            "When asked to search, call the dictionary_search tool."
-        ),
-        model=model,
-        mcp_servers=[_build_mcp_client()],
-    )
-    result = await Runner.run(
-        agent,
-        "Search for cozy dining options near downtown. Use the dictionary_search tool.",
-    )
-    return {
-        "final_output": str(result.final_output),
-        "tool_called": True,
-    }
+    async with _build_mcp_client() as mcp_server:
+        agent = Agent(
+            name="dictionary-search-agent",
+            instructions=(
+                "You are a helpful assistant with access to a dictionary-search tool. "
+                "When asked to search, call the dictionary_search tool."
+            ),
+            model=model,
+            mcp_servers=[mcp_server],
+        )
+        result = await Runner.run(
+            agent,
+            "Search for cozy dining options near downtown. Use the dictionary_search tool.",
+        )
+        return {
+            "final_output": str(result.final_output),
+            "tool_called": True,
+        }
 
 
 async def call_greeting_demo(config_path: str) -> dict[str, Any]:
     model = _build_model(config_path)
-    agent = Agent(
-        name="greeting-agent",
-        instructions="Use the greeting tool to greet the user named 'Trae' in a friendly style.",
-        model=model,
-        mcp_servers=[_build_mcp_client()],
-    )
-    result = await Runner.run(agent, "Please greet Trae.")
-    return {
-        "final_output": str(result.final_output),
-        "tool_called": True,
-    }
+    async with _build_mcp_client() as mcp_server:
+        agent = Agent(
+            name="greeting-agent",
+            instructions="Use the greeting tool to greet the user named 'Trae' in a friendly style.",
+            model=model,
+            mcp_servers=[mcp_server],
+        )
+        result = await Runner.run(agent, "Please greet Trae.")
+        return {
+            "final_output": str(result.final_output),
+            "tool_called": True,
+        }
 
 
 def main() -> int:

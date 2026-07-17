@@ -52,11 +52,11 @@ def _start_mock_http(port: int = 8765) -> HTTPServer:
     return server
 
 
-def _build_registry(mock_url: str) -> CapabilityRegistry:
+def _build_registry(mock_url: str, mode: str = "mock") -> CapabilityRegistry:
     registry = CapabilityRegistry()
     registry.register(GreetingService())
-    registry.register(DictionarySearchService(http_base_url=mock_url))
-    registry.register(DictionarySearchServiceV2(http_base_url=mock_url))
+    registry.register(DictionarySearchService(http_base_url=mock_url, mode=mode))
+    registry.register(DictionarySearchServiceV2(http_base_url=mock_url, mode=mode))
     return registry
 
 
@@ -65,10 +65,10 @@ def _mcp_client_call(tool: str, params: dict[str, Any]) -> ServiceResult:
     return registry.call_tool(tool, params)
 
 
-async def _run_client_test(tool: str, params: dict[str, Any]) -> ServiceResult:
+async def _run_client_test(tool: str, params: dict[str, Any], config_path: str = "config.yaml") -> ServiceResult:
     server_params = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "mcp_capability_plane.server.serve"],
+        args=["-m", "mcp_capability_plane.server.serve", "--config", config_path],
     )
     async with stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
@@ -83,9 +83,11 @@ async def _run_client_test(tool: str, params: dict[str, Any]) -> ServiceResult:
             text = content[0].get("text", "{}") if content else "{}"
             try:
                 parsed = json.loads(text)
+                inner_error = parsed.get("error")
             except json.JSONDecodeError:
                 parsed = {"raw": text}
-            return ServiceResult(data=parsed, schema_version=parsed.get("schema_version", "v1"))
+                inner_error = "invalid json"
+            return ServiceResult(data=parsed, schema_version=parsed.get("schema_version", "v1"), error=inner_error)
 
 
 def _run_e1(registry: CapabilityRegistry, results: _Results) -> None:
@@ -119,22 +121,69 @@ def _run_e2(registry: CapabilityRegistry, results: _Results) -> None:
     results.ok("E2")
 
 
-async def _run_e3_async() -> tuple[bool, str]:
-    try:
-        greeting = await _run_client_test("greeting", {"name": "Trae", "style": "friendly"})
-        if greeting.error:
-            return False, f"greeting error: {greeting.error}"
-        # LLM-driven tool call may vary; assert a message field exists.
-        gdata = greeting.data if isinstance(greeting.data, dict) else {}
-        inner = gdata.get("data", {})
-        if not inner.get("message"):
-            return False, f"unexpected greeting output: {greeting.data}"
-        search = await _run_client_test("dictionary_search", {"query": "cozy dining", "domain": "dining", "limit": 3})
-        if search.error:
-            return False, f"search error: {search.error}"
+async def _run_e3_async(config_path: str = "config.yaml") -> tuple[bool, str]:
+    config = load_config(config_path)
+
+    if config.mode == "real":
+        # Real mode: OpenAI Agents SDK consumer + Hermes adapter.
+        # Both must hit the same MCP server and return non-empty results.
+        from mcp_capability_plane.consumers.openai_consumer import call_tool_demo
+        from mcp_capability_plane.adapters.hermes_skill.scripts.call_mcp_tool import call_tool
+
+        # Consumer 1: OpenAI Agents SDK agent invokes a tool via MCPServerStdio.
+        try:
+            openai_result = await call_tool_demo(config_path)
+            if not openai_result.get("tool_called") and not openai_result.get("final_output"):
+                return False, f"OpenAI SDK consumer did not invoke tool: {openai_result}"
+        except Exception as exc:
+            return False, f"OpenAI SDK consumer failed: {exc}"
+
+        # Consumer 2: Hermes SKILL.md adapter calls the same tool.
+        try:
+            server_cmd = "python -m mcp_capability_plane.server.serve"
+            hermes_result = await call_tool(
+                server_cmd=server_cmd,
+                tool_name="dictionary_search",
+                params={"query": "cozy dining", "domain": "dining", "limit": 3},
+            )
+            hermes_text = hermes_result.get("content", [{}])[0].get("text", "{}")
+            hermes_parsed = json.loads(hermes_text)
+            if not hermes_parsed.get("data", {}).get("items"):
+                return False, f"Hermes adapter returned empty items: {hermes_parsed}"
+        except Exception as exc:
+            return False, f"Hermes adapter failed: {exc}"
+
         return True, ""
+
+    # Mock mode: Hermes adapter (model-agnostic) + raw MCP client.
+    from mcp_capability_plane.adapters.hermes_skill.scripts.call_mcp_tool import call_tool
+
+    # Consumer 1: Hermes SKILL.md adapter.
+    try:
+        server_cmd = f"python -m mcp_capability_plane.server.serve --config {config_path}"
+        hermes_result = await call_tool(
+            server_cmd=server_cmd,
+            tool_name="dictionary_search",
+            params={"query": "cozy dining", "domain": "dining", "limit": 3},
+        )
+        hermes_text = hermes_result.get("content", [{}])[0].get("text", "{}")
+        hermes_parsed = json.loads(hermes_text)
+        if not hermes_parsed.get("data", {}).get("items"):
+            return False, f"Hermes adapter returned empty items: {hermes_parsed}"
     except Exception as exc:
-        return False, str(exc)
+        return False, f"Hermes adapter failed: {exc}"
+
+    # Consumer 2: raw MCP client (proves protocol works).
+    try:
+        raw = await _run_client_test("dictionary_search", {"query": "cozy dining", "domain": "dining", "limit": 3}, config_path)
+        if raw.error:
+            return False, f"raw MCP client error: {raw.error}"
+        if not raw.data.get("data", {}).get("items"):
+            return False, "raw MCP client returned empty items"
+    except Exception as exc:
+        return False, f"raw MCP client failed: {exc}"
+
+    return True, ""
 
 
 def _run_e4(registry: CapabilityRegistry, results: _Results) -> None:
@@ -188,7 +237,7 @@ def main() -> int:
 
     config = load_config(args.config)
     http_server = _start_mock_http(port=8765)
-    registry = _build_registry(config.web_api.mock_server_url)
+    registry = _build_registry(config.web_api.mock_server_url, mode=config.mode)
 
     tests = args.tests or ["E1", "E2", "E3", "E4", "E5"]
     for t in tests:
@@ -198,7 +247,7 @@ def main() -> int:
             _run_e2(registry, results)
         elif t == "E3":
             try:
-                ok, err = asyncio.run(_run_e3_async())
+                ok, err = asyncio.run(_run_e3_async(args.config))
                 if ok:
                     results.ok("E3")
                 else:

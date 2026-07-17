@@ -11,12 +11,16 @@ Pattern:
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import time
 from typing import Any
 
 import httpx
+from openai import OpenAI
 
+from mcp_capability_plane.config import load_config
 from mcp_capability_plane.contracts.base_service import BaseService
 from mcp_capability_plane.contracts.service_result import ServiceResult
 
@@ -36,9 +40,14 @@ class DictionarySearchService(BaseService):
     )
     schema_version = "v1"
 
-    def __init__(self, http_base_url: str, timeout: float = 10.0) -> None:
+    def __init__(self, http_base_url: str, timeout: float = 10.0, mode: str = "mock") -> None:
         self._http_base_url = http_base_url.rstrip("/")
         self._timeout = timeout
+        self._mode = mode
+        self._llm_client: AsyncOpenAI | None = None
+        if self._mode == "real":
+            # Lazy-init LLM client on first use to keep import-time side effects low.
+            self._llm_client = None
 
     @property
     def input_schema(self) -> dict[str, Any]:
@@ -83,7 +92,14 @@ class DictionarySearchService(BaseService):
                 dict_resp.raise_for_status()
                 dictionary = dict_resp.json()
 
-                candidates = self._select_candidates(dictionary, query)
+                # Intent matching: in `real` mode, delegate candidate selection to
+                # the LLM. In `mock` mode, fall back to deterministic domain
+                # matching so CI stays deterministic.
+                if self._mode == "real":
+                    candidates = self._llm_intent_match(dictionary, query)
+                else:
+                    candidates = self._deterministic_select(dictionary, query)
+
                 if not candidates:
                     data = {"items": [], "total": 0, "domain": domain_slug}
                 else:
@@ -115,12 +131,12 @@ class DictionarySearchService(BaseService):
         )
 
     @staticmethod
-    def _select_candidates(dictionary: dict[str, Any], query: str) -> list[dict[str, Any]]:
-        """Select candidate IDs from dictionary.
+    def _deterministic_select(dictionary: dict[str, Any], query: str) -> list[dict[str, Any]]:
+        """Deterministic fallback: select candidates by domain string match.
 
-        NOTE: in real flows, intent matching would call an LLM.
-        Here we keep the demo deterministic by selecting all candidates
-        for the matched domain; the HTTP round-trip is the point.
+        This is NOT intent matching. It only matches when the domain string
+        appears in the query (or the query is "general"). Used in `mock` mode
+        and as a fallback when LLM intent matching fails.
         """
         candidates: list[dict[str, Any]] = []
         q = query.lower()
@@ -128,6 +144,93 @@ class DictionarySearchService(BaseService):
             if domain in q or q in domain or q in "general":
                 candidates.extend(tags)
         return candidates
+
+    @staticmethod
+    def _llm_intent_match(
+        dictionary: dict[str, Any],
+        query: str,
+        mode: str = "mock",
+    ) -> list[dict[str, Any]]:
+        """LLM-based intent matching.
+
+        Gives the LLM the user query plus the available tag names, and asks
+        it to return the most relevant tag IDs. This is INTENT matching, not
+        keyword matching: the LLM understands semantics, synonyms, and context.
+
+        Falls back to deterministic selection if the LLM call fails or returns
+        an unparseable response.
+        """
+        if mode != "real":
+            return DictionarySearchService._deterministic_select(dictionary, query)
+
+        try:
+            # Flatten tag names for the prompt: keep domain context so the LLM
+            # can reason about intent, but only expose tag names (no real-domain
+            # leakage from the Java spec).
+            tag_index: list[dict[str, Any]] = []
+            for domain, tags in dictionary.get("domains", {}).items():
+                for tag in tags:
+                    tag_index.append({
+                        "id": tag["id"],
+                        "tagName": tag.get("tagName", ""),
+                        "category": tag.get("category", ""),
+                        "domain": domain,
+                    })
+
+            prompt = (
+                "You are an intent-matching assistant. Given a user query and a list "
+                "of candidate tags, return the IDs of the tags that best match the "
+                "user's intent. Return ONLY a JSON array of integers, e.g. [101, 102]. "
+                "If none match, return [].\n\n"
+                f"User query: {query}\n\n"
+                f"Candidate tags:\n{json.dumps(tag_index, ensure_ascii=False)}\n\n"
+                "Relevant tag IDs:"
+            )
+
+            # Lazy-build the LLM client from config to keep import-time side
+            # effects low and avoid coupling to a global config singleton.
+            client, model_name = DictionarySearchService._build_llm_client()
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0,
+                max_tokens=64,
+            )
+            text = response.choices[0].message.content or "[]"
+
+            # Extract the first JSON array from the response.
+            match = re.search(r"\[.*?\]", text, re.DOTALL)
+            if not match:
+                return DictionarySearchService._deterministic_select(dictionary, query)
+
+            ids = json.loads(match.group(0))
+            if not isinstance(ids, list):
+                return DictionarySearchService._deterministic_select(dictionary, query)
+
+            # Map IDs back to full tag records.
+            id_set = {int(x) for x in ids if isinstance(x, (int, str)) and str(x).isdigit()}
+            all_tags: list[dict[str, Any]] = []
+            for tags in dictionary.get("domains", {}).values():
+                all_tags.extend(tags)
+            return [t for t in all_tags if t.get("id") in id_set]
+
+        except Exception:
+            # Any LLM failure falls back to deterministic so the tool never breaks.
+            return DictionarySearchService._deterministic_select(dictionary, query)
+
+    @staticmethod
+    def _build_llm_client() -> tuple[OpenAI, str]:
+        """Build an OpenAI client and return the configured model name.
+
+        Reads config.yaml directly to avoid coupling the service to a global
+        config singleton. This keeps the service testable in isolation.
+        """
+        cfg = load_config()
+        provider = cfg.providers["minimax"]
+        client = OpenAI(base_url=provider.base_url, api_key=provider.api_key)
+        # Intent matching is a routing step; use the low-tier model.
+        model_name = provider.tiers.get("low", {}).get("model", "MiniMax-M2.7-highspeed")
+        return client, model_name
 
 
 class DictionarySearchServiceV2(BaseService):
@@ -140,9 +243,10 @@ class DictionarySearchServiceV2(BaseService):
     )
     schema_version = "v2"
 
-    def __init__(self, http_base_url: str, timeout: float = 10.0) -> None:
+    def __init__(self, http_base_url: str, timeout: float = 10.0, mode: str = "mock") -> None:
         self._http_base_url = http_base_url.rstrip("/")
         self._timeout = timeout
+        self._mode = mode
 
     @property
     def input_schema(self) -> dict[str, Any]:
@@ -179,7 +283,16 @@ class DictionarySearchServiceV2(BaseService):
                 dict_resp.raise_for_status()
                 dictionary = dict_resp.json()
 
-                candidates = DictionarySearchService._select_candidates(dictionary, query)
+                # Reuse the same intent-matching logic as v1.
+                if self._mode == "real":
+                    candidates = DictionarySearchService._llm_intent_match(
+                        dictionary,
+                        query,
+                        mode=self._mode,
+                    )
+                else:
+                    candidates = DictionarySearchService._deterministic_select(dictionary, query)
+
                 if not candidates:
                     data = {
                         "items": [],

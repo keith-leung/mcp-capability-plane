@@ -56,7 +56,7 @@ class McpCapabilityServer:
             fn = _make_dispatcher(service)
             # Build a signature from the service's input_schema so FastMCP
             # emits the correct JSON schema and validates arguments correctly.
-            schema_props = service.input_schema.get("properties", {})
+            schema_props = service.input_schema
             parameters = []
             for param_name, meta in schema_props.items():
                 default = inspect.Parameter.empty

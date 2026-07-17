@@ -26,7 +26,7 @@ This repo closes two prior gaps:
 │  Agent (OpenAI Agents SDK OR Hermes skill)              │
 │  calls MCP tool: "dictionary_search"                    │
 └───────────────────────┬─────────────────────────────────┘
-                        │ MCP transport (stdio / streamable-http)
+                        │ MCP transport (stdio + streamable-http, both tested)
                         ▼
 ┌─────────────────────────────────────────────────────────┐
 │  McpCapabilityServer (FastMCP lineage: bundled MCP SDK) │
@@ -68,6 +68,26 @@ This repo closes two prior gaps:
 **MCP-wraps-web-API** gives you both: a framework-neutral MCP contract *and* real system integration. The agent calls `search_knowledge_base(query)` while MCP translates to `GET /v1/search?q=...` under the hood. The 2026-04-15 OpenAI Agents SDK convergence (MCP as a first-class harness primitive) is the strongest signal that the industry is standardizing on capability contracts, not ad-hoc REST.
 
 For the full three-way tradeoff, see [docs/ADR-001.md](docs/ADR-001.md).
+
+---
+
+## Architecture Decisions
+
+### Why MCP-wraps-web-API instead of raw REST in the agent
+
+Raw REST in the agent means every framework needs its own HTTP client, every upstream change breaks every agent, and there is no contract stability. MCP-wraps-web-API keeps the agent on a **framework-neutral contract** while the upstream API is free to evolve behind the plane. The agent never knows whether the capability is backed by REST, GraphQL, gRPC, or a mock — it only sees the MCP tool schema.
+
+### Why official `mcp` SDK bundled FastMCP instead of PrefectHQ FastMCP 3.0
+
+The bundled lineage tracks the **canonical SDK** and its v2 rename path (`MCPServer`). It reduces external dependencies and stays aligned with the OpenAI Agents SDK's own MCP client (`agents.mcp.MCPServerStdio`), which ships from the same SDK ecosystem.
+
+### Why v1/v2 tool coexistence instead of a breaking change
+
+A **versioned contract** is the core promise of a capability plane. Breaking the schema forces every consumer to update in lockstep; versioning lets v1 and v2 coexist while the plane absorbs the change. See [docs/ADR-001.md](docs/ADR-001.md) §2.C for the evidence.
+
+### Why SKILL.md adapter instead of a full Hermes install
+
+E provides **bridge material** — a `SKILL.md` plus a thin Python wrapper (`scripts/call_mcp_tool.py`) that shells out to the MCP client. Layer-2 assembles it into a full Hermes install. This keeps E's scope tight and avoids coupling the capability plane to a specific cognition/skill layer.
 
 ---
 
@@ -118,6 +138,7 @@ python -m mcp_capability_plane.run --config config.yaml
 |---|---|
 | `python -m mcp_capability_plane.run --config config.yaml` | Starts mock HTTP + FastMCP, runs E1–E5, prints pass/fail table, exits 0 iff all pass. |
 | `python -m mcp_capability_plane.server.serve` | Runs the FastMCP server (stdio transport). |
+| `pytest tests/test_http_transport.py` | Verifies streamable-http transport end-to-end (server + client + tool call). |
 | `python -m mcp_capability_plane.consumers.openai_consumer` | OpenAI Agents SDK consumer demo. |
 | `python scripts/run_consumer_hermes.py` | Hermes-skill adapter demo. |
 
@@ -133,7 +154,7 @@ python -m mcp_capability_plane.run --config config.yaml
 
 ### E2 — MCP-wraps-a-real-web-API
 
-`DictionarySearchService.execute()` calls the mock HTTP server's `/dictionary` and `/search` endpoints. The agent never sees HTTP. The dictionary-then-search pattern is faithfully abstracted from the Java spec: agent fetches a dictionary of valid tag IDs first, then searches by exact ID match (no LIKE).
+`DictionarySearchService.execute()` calls the mock HTTP server's `/dictionary` and `/search` endpoints. The agent never sees HTTP. The dictionary-then-search pattern works as follows: the agent fetches a dictionary of valid tag IDs first, then searches by exact ID match (no LIKE).
 
 ### E3 — Cross-framework consumption
 
@@ -197,6 +218,6 @@ Every tool call returns `ServiceResult.cost_usd`. `ToolCostReport` aggregates pe
 
 ## Dev notes
 
-- The `BaseService` ABC + `ServiceResult` + `to_mcp_tool_definition()` shape is lifted from `reference/base_service.py`. The gap being closed: the helper that nothing consumed now has a consumer (the running MCP server).
-- The dictionary-then-search pattern is abstracted from `reference/java_backend_AGENT_API_SPEC.md`. No real endpoints or private domains are shipped.
+- The `BaseService` ABC + `ServiceResult` + `to_mcp_tool_definition()` give a stable tool contract that the running MCP server consumes.
+- No real endpoints or private domains are shipped; the mock HTTP server stands in for the upstream web API.
 - `config.yaml` contains real API keys and is gitignored. `config.example.yaml` is the template.

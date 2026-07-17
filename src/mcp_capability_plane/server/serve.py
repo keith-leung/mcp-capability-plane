@@ -21,8 +21,8 @@ def main() -> None:
     config = load_config()
     registry = CapabilityRegistry()
     registry.register(GreetingService())
-    registry.register(DictionarySearchService(http_base_url=config.web_api.mock_server_url))
-    registry.register(DictionarySearchServiceV2(http_base_url=config.web_api.mock_server_url))
+    registry.register(DictionarySearchService(http_base_url=config.web_api.mock_server_url, mode=config.mode))
+    registry.register(DictionarySearchServiceV2(http_base_url=config.web_api.mock_server_url, mode=config.mode))
     server = McpCapabilityServer(registry=registry)
     server.start(transport="stdio")
 
