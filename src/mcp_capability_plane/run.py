@@ -95,13 +95,22 @@ def _run_e1(registry: CapabilityRegistry, results: _Results) -> None:
     if len(tools) < 2:
         results.fail("E1", f"expected >=2 tools, got {len(tools)}")
         return
+    # M3: required-field enforcement means each tool needs its required params.
+    # Provide valid params per tool rather than empty {}.
+    valid_params = {
+        "greeting": {"name": "E1-smoke"},
+        "dictionary_search": {"query": "E1 smoke test"},
+        "dictionary_search_v2": {"query": "E1 smoke test"},
+    }
     for tool_def in tools:
-        res = registry.call_tool(tool_def["name"], {})
+        name = tool_def["name"]
+        params = valid_params.get(name, {})
+        res = registry.call_tool(name, params)
         if res.error:
-            results.fail("E1", f"{tool_def['name']} error: {res.error}")
+            results.fail("E1", f"{name} error: {res.error}")
             return
         if not res.data:
-            results.fail("E1", f"{tool_def['name']} returned empty data")
+            results.fail("E1", f"{name} returned empty data")
             return
     results.ok("E1")
 

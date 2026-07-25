@@ -19,6 +19,86 @@ This repo closes two prior gaps:
 
 ---
 
+## Construction Path — toward a governed capability plane
+
+Tool-calling and LangGraph-based agent development are two pillars of enterprise
+LLM engineering. The tutorial version of tool-calling is "define a function, let
+the LLM call it." The enterprise version is a **governed control plane**: *who*
+may call *what*, with *what* validated arguments, leaving *what* audit trail,
+under *what* rate/approval/failure controls. A "plane" is a control layer, not a
+server. This repo has both the data path (a real MCP server + real cross-framework
+consumption) **and** the control layer (the `enforce` governance chokepoint,
+below).
+
+Each mechanism carries an acceptance criterion and a mutation proof (break the
+mechanism → the acceptance fails), the same verification discipline used elsewhere
+in this portfolio.
+
+### Where this repo is now (honest baseline)
+
+**Built:**
+- Real FastMCP server exposing a registry of tools; real MCP round-trip.
+- Cross-framework consumption: OpenAI Agents SDK (a real framework) + a Hermes
+  `SKILL.md` shell-out adapter (a thin bridge, not a second full framework — the
+  "two frameworks" framing is really one framework + one adapter).
+- **Partial** schema versioning (E4: v1/v2 service coexistence) — no deprecation
+  window, no migration, no per-caller version pinning.
+- **Partial** cost observability (E5: per-tool `cost_usd` + tokens) — no error
+  rate, no latency percentiles, no call-count metrics.
+
+**Built — the governance core (M1 + M2): a single `enforce` chokepoint every tool
+call passes through, applied before `execute` is reached.**
+- **Authorization**: per-caller-per-tool capability scope; an out-of-scope call is
+  denied before `execute`.
+- **Input validation**: params checked against the service's `input_schema`
+  (type / required / range / enum) server-side, before `execute` — the schema is a
+  contract, not just advertised.
+- **Audit**: every call (executed / denied / errored) appends exactly one immutable
+  record.
+- **Approval / HITL**: sensitive tools require a matching approval token before
+  `execute`.
+- **Rate limiting** per (caller, tool) window, and a **per-tool circuit breaker**
+  so one failing tool is isolated, not cascaded.
+
+On the real path: both `CapabilityRegistry.call_tool` and the MCP dispatcher route
+through `GovernedExecutor.enforce` — there is no second path to `execute` — and a
+test spy fires only past the gate, proving `execute` is never reached for a
+denied/invalid call. (An earlier revision had the MCP dispatcher call
+`service.execute` directly, bypassing governance; that bypass was closed.)
+
+One demo-level cleanup remains (E-1): verify the OpenAI consumer demo's reported
+`tool_called` against the actual invocation rather than a hardcoded value.
+
+### The path (milestones by importance)
+
+**M1 — Governed access** (authorization + immutable audit + schema validation
+before execute) **and M2 — Runtime safety** (approval/HITL + per-(caller,tool)
+rate limiting + per-tool circuit breaker) **are built and verified** — see the
+governance-core list above. Each carries its mutation proof: remove the authz
+check → the denied call executes; skip the audit append → record count < call
+count; remove validation → bad args reach execute; remove a runtime control → the
+sensitive call executes unapproved / the over-quota call succeeds / the failing
+tool keeps being called. `execute`-not-reached is proven by a spy.
+
+**M3 — Lifecycle & operability (matures the plane; partial today).**
+Full **schema versioning**: deprecation windows, migration, per-caller version
+pinning (extends E4 beyond coexistence — ties to A6). Full **observability**:
+per-tool call count, error rate, latency percentiles, cost (extends E5 beyond
+cost — ties to C).
+- *Acceptance:* a caller pinned to v1 keeps getting v1 after v2 ships and v1 is
+  marked deprecated (with a deprecation signal); the metrics surface error rate
+  and p99 per tool, not just cost.
+- *Mutation:* remove version pinning → the v1 caller silently gets v2; drop the
+  error/latency metrics → the observability assertion fails.
+
+**Frontier — agentic tool use (honestly not attempted).**
+Tool **selection / routing** when many tools are registered (the LLM's choice
+degrades with tool count) and **multi-tool orchestration** (dependencies, chains,
+flow-graph control). Named as the destination; the flow-graph control problem is
+open here, not solved — the same honest boundary as agentic RAG in repo D.
+
+---
+
 ## Architecture
 
 ```
@@ -175,31 +255,6 @@ Every tool call returns `ServiceResult.cost_usd`. `ToolCostReport` aggregates pe
 ### E6 — ADR
 
 [`docs/ADR-001.md`](docs/ADR-001.md) walks the three-way tradeoff (raw-web-API-in-agent vs MCP-only-pure-Python vs MCP-wraps-web-API) with the demos as evidence for the locked winner.
-
----
-
-## §6.5 Keyword presence checklist
-
-| Keyword | Where present |
-|---|---|
-| **MCP** | Server, tools, transport, README, ADR |
-| **FastMCP** | `McpCapabilityServer`, README, ADR |
-| **A2A** | README mentions MCP = agent↔tools, A2A = agent↔agent; `docs/A2A-stub.md` |
-| **AAIF** | README, ADR |
-| **AGENTS.md** | [`AGENTS.md`](AGENTS.md) in repo root |
-| **Anthropic Agent Skills** | Hermes adapter is a SKILL.md |
-| **progressive disclosure** | README, ADR |
-| **OpenAI Agents SDK** | Consumer #1, README |
-| **Hermes SKILL.md adapter** | Consumer #2, `src/mcp_capability_plane/adapters/hermes_skill/SKILL.md` |
-| **versioned tool schema** | E4, `DictionarySearchServiceV2`, README |
-| **per-tool cost** | E5, `ServiceResult.cost_usd`, `ToolCostReport` |
-| **dictionary-then-search** | E2, `DictionarySearchService`, mock HTTP server |
-| **MCP gateways** | ADR names StackOne, Composio, Pipedream, Arcade |
-| **2026-04-15 OAI SDK convergence** | README, ADR |
-| **ACP/ANP** | README mentions as competing/overlapping standards |
-| **MCP-wraps-a-real-web-API** | Headline, README, E2, ADR |
-| **cross-framework consumption** | E3, README |
-| **capability registry** | `CapabilityRegistry`, README |
 
 ---
 

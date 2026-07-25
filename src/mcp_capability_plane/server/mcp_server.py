@@ -1,11 +1,12 @@
 """McpCapabilityServer — FastMCP server wired to the CapabilityRegistry.
 
-E1 closes the gap: BaseService.to_mcp_tool_definition() had a consumer,
-but never a real one. The registry + server now consume it.
-
-Chosen lineage: official MCP Python SDK bundled FastMCP (v1.28.1),
-MCP spec revision 2025-03-26. Tracks the canonical SDK and the v2 rename
-path (MCPServer).
+Every MCP tool call routes through ``registry.call_tool_as`` — the governed
+chokepoint — NOT through a direct ``service.execute``. An earlier revision
+had the dispatcher call ``svc.execute(kwargs)`` directly, bypassing the
+registry, which would have made any registry-level governance decorative
+on the path agents actually use. That bypass is closed: the dispatcher is
+now a thin wrapper around ``call_tool_as`` with the server's configured
+caller identity.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 from mcp_capability_plane.contracts.service_result import ServiceResult
+from mcp_capability_plane.server.governance import Caller
 from mcp_capability_plane.server.registry import CapabilityRegistry
 
 logger = logging.getLogger(__name__)
@@ -25,17 +27,29 @@ logger = logging.getLogger(__name__)
 class McpCapabilityServer:
     """Real MCP server exposing the registry's tools.
 
-    Tools are registered dynamically from the registry using FastMCP.add_tool().
-    Each MCP tool function is a thin dispatcher that delegates to the
-    corresponding BaseService.execute().
+    ``caller`` is the server's configured identity — every call arriving
+    through this server (stdio or streamable-http) is attributed to it.
+    Its ``allowed_tools`` scope is enforced by the governor before any
+    ``execute`` runs.
 
-    Because FastMCP auto-generates the input schema from the Python function
-    signature, we patch __signature__ on each dispatcher so the emitted MCP
-    schema matches the service's declared input_schema.
+    Tools are registered dynamically from the registry using FastMCP.add_tool().
+    Each MCP tool function is a thin dispatcher that delegates to
+    ``registry.call_tool_as(caller, ...)`` — there is no direct execute.
     """
 
-    def __init__(self, registry: CapabilityRegistry, name: str = "mcp-capability-plane") -> None:
+    def __init__(
+        self,
+        registry: CapabilityRegistry,
+        name: str = "mcp-capability-plane",
+        *,
+        caller: Caller | None = None,
+    ) -> None:
         self._registry = registry
+        # Default server caller: unrestricted. Production deployments pass
+        # a scoped caller so the server itself enforces a tool allowlist.
+        self.caller = caller or Caller(
+            caller_id="mcp-server", allowed_tools=frozenset({"*"})
+        )
         self._mcp = FastMCP(name)
         self._register_tools()
 
@@ -45,15 +59,18 @@ class McpCapabilityServer:
             if service is None:
                 continue
 
-            def _make_dispatcher(svc):
+            # The dispatcher is the ONLY entry point for MCP tool calls.
+            # It must route through registry.call_tool_as (the governed
+            # chokepoint), never through service.execute directly.
+            def _make_dispatcher(svc, server):
                 def dispatcher(**kwargs: Any) -> dict[str, Any]:
-                    result = svc.execute(kwargs)
+                    result = server._registry.call_tool_as(server.caller, svc.name, kwargs)
                     return result.as_dict()
                 dispatcher.__name__ = svc.name
                 dispatcher.__qualname__ = svc.name
                 return dispatcher
 
-            fn = _make_dispatcher(service)
+            fn = _make_dispatcher(service, self)
             # Build a signature from the service's input_schema so FastMCP
             # emits the correct JSON schema and validates arguments correctly.
             schema_props = service.input_schema
@@ -98,3 +115,4 @@ class McpCapabilityServer:
     @property
     def registry(self) -> CapabilityRegistry:
         return self._registry
+
